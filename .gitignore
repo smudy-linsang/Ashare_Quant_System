@@ -1,0 +1,6 @@
+data/
+venv/
+logs/
+__pycache__/
+*.pyc
+*.muse-github-snapshot-sync.json

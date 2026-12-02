@@ -1,0 +1,336 @@
+# 回测引擎骨架 v0.1 —— 实现《策略设计文档》§4–§6 的机制，不含选股信号本身
+# 依据：~/workspace/quant-system/docs/strategy-design.md v0.1（2026-12-02）
+# 用途：先验证“月度调仓 + 缓冲换手 + 成本 + 指标”的机制正确，再接真实因子数据。
+# 注意：本文件只做机制验证；任何用合成数据跑出的收益都不是策略回测结果，不得对外报为回测结论。
+"""Backtest engine skeleton (v0.1).
+
+Implements the mechanics of strategy-design.md:
+- §4.1 monthly rebalance: signal = last trading day of month,
+  execution = next trading day close (defer up to 3 trading days if untradable).
+- §4.2/§4.3 target 40 names, equal weight, single-name <=5% (2.5% equal weight).
+- §5.2 turnover budget + buffer rule: a holding stays while its composite-score
+  rank is within the top 60% of the candidate pool; a newcomer replaces a holding
+  only if its score exceeds the replaced holding's score by >= 0.5 z.
+- §6.3 costs: buy 0.079%/side, sell 0.129%/side (commission + tax + fees + slippage).
+- §6.2 metrics: annual return, max drawdown, annualised vol, Sharpe, turnover,
+  cost drag. Benchmark blending is the caller's job (bond/cash leg comes from
+  index series, not invented here).
+"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pandas as pd
+
+BUY_COST = 0.00079   # §6.3 买入约 0.079%/边
+SELL_COST = 0.00129  # §6.3 卖出约 0.129%/边（含 0.05% 印花税）
+TARGET_NAMES = 40    # §4.2
+HOLD_RANK_FRAC = 0.60  # §5.2 持有线：候选池前 60%
+REPLACE_GAP_Z = 0.5    # §5.2 替换分差
+MAX_DEFER_DAYS = 3     # §4.1 涨跌停顺延上限
+
+
+def load_price_panel(csv_paths, price_col="收盘", date_col="日期",
+                     code_col="股票代码"):
+    """Load AKShare qfq CSVs (one file per stock) into a date x code panel."""
+    frames = []
+    for path in csv_paths:
+        df = pd.read_csv(path, usecols=[date_col, code_col, price_col])
+        code = str(df[code_col].iloc[0]).zfill(6)
+        s = df.set_index(pd.to_datetime(df[date_col]))[price_col]
+        s.name = code
+        frames.append(s)
+    panel = pd.concat(frames, axis=1).sort_index()
+    panel.index.name = "date"
+    return panel
+
+
+def rebalance_calendar(prices: pd.DataFrame):
+    """Return list of (signal_date, execution_date) per §4.1.
+
+    Signal = last trading day of each month; execution = next trading day.
+    """
+    dates = prices.index
+    months = dates.to_period("M").unique()
+    out = []
+    for m in months:
+        month_days = dates[dates.to_period("M") == m]
+        signal = month_days[-1]
+        pos = dates.get_loc(signal)
+        if pos + 1 < len(dates):
+            out.append((signal, dates[pos + 1]))
+    return out
+
+
+def vol120(close: pd.Series) -> float:
+    """§2.3: annualised 120-trading-day volatility from log returns."""
+    r = np.log(close / close.shift(1)).dropna()
+    if len(r) < 100:
+        return float("nan")
+    return float(r.tail(120).std(ddof=1) * math.sqrt(250))
+
+
+def _exec_price(prices: pd.DataFrame, code: str, exec_date, log: list) -> float:
+    """Execution-day close; defer up to MAX_DEFER_DAYS trading days if missing."""
+    idx = prices.index
+    pos = idx.get_loc(exec_date) if exec_date in idx else None
+    if pos is None:
+        pos = int(np.searchsorted(idx.values, np.datetime64(exec_date)))
+    for k in range(MAX_DEFER_DAYS + 1):
+        if pos + k >= len(idx):
+            break
+        p = prices.iloc[pos + k].get(code, np.nan)
+        if pd.notna(p):
+            if k:
+                log.append(f"{code}: execution deferred {k} trading day(s) "
+                           f"from {exec_date.date()}")
+            return float(p)
+    log.append(f"{code}: untradable after {MAX_DEFER_DAYS} days from "
+               f"{exec_date.date()}, trade skipped")
+    return float("nan")
+
+
+def simulate(prices: pd.DataFrame, scores: pd.DataFrame,
+             initial_capital: float = 1_000_000.0,
+             target_names: int = TARGET_NAMES,
+             equity_frac: float = 0.55,
+             sector: dict | None = None,
+             max_monthly_turnover: float = 0.40,
+             return_daily: bool = False):
+    """Monthly equal-weight simulation over the equity sleeve.
+
+    prices: date x code qfq close panel.
+    scores: signal-date x code composite z-scores; NaN = not eligible that month.
+    sector: optional code -> industry name; enforces the §4.3 30% industry cap.
+    max_monthly_turnover: §5.2 hard cap 40% single-side per month; enforced by
+      restoring the best-ranked would-be-sold holding until sells fit the cap.
+      The first rebalance (initial build from cash) is excluded from the cap:
+      it is investment, not turnover.
+    return_daily: if True, also return a daily NAV series (holdings carried
+      at the forward-filled close between rebalances; non-equity sleeve at
+      par, same convention as the monthly NAV).
+    Returns (nav Series indexed by date, trades DataFrame, metrics dict, log list)
+    or, with return_daily=True, that tuple plus the daily NAV Series.
+    The non-equity sleeve (bond/cash) is NOT simulated here: the caller blends
+    it in from index series. NAV below is the equity sleeve scaled to
+    equity_frac of total capital, plus the untouched non-equity cash balance
+    carried at par (so total NAV never invents bond returns).
+    """
+    calendar = rebalance_calendar(prices)
+    log: list[str] = []
+    holdings: dict[str, float] = {}  # code -> shares
+    cash = initial_capital * equity_frac  # equity sleeve cash
+    nav_rows, trade_rows = [], []
+    snapshots = []  # (exec_date, holdings dict, cash) for daily NAV
+
+    for signal_date, exec_date in calendar:
+        if signal_date not in scores.index:
+            continue
+        s = scores.loc[signal_date].dropna().sort_values(ascending=False)
+        if len(s) == 0:
+            continue
+        candidates = list(s.index)
+        rank = {c: i + 1 for i, c in enumerate(candidates)}
+        hold_line = max(1, int(math.ceil(len(candidates) * HOLD_RANK_FRAC)))
+
+        # --- execution prices first (needed for the turnover cap) ---
+        universe = set(holdings) | set(candidates)
+        px = {c: _exec_price(prices, c, exec_date, log) for c in universe}
+
+        # --- target selection with §5.2 buffer rule ---
+        keep = [c for c in holdings if c in rank and rank[c] <= hold_line]
+        newcomers = [c for c in candidates if c not in keep]
+        target = list(keep)
+        for c in newcomers:  # free slots: top-ranked newcomers, no gap test
+            if len(target) >= target_names:
+                break
+            target.append(c)
+        # full house: a newcomer displaces the weakest kept holding only if
+        # it beats it by >= REPLACE_GAP_Z (§5.2)
+        if len(target) >= target_names and newcomers and keep:
+            weakest = min(keep, key=lambda x: s.get(x, -np.inf))
+            for c in newcomers:
+                if c in target:
+                    continue
+                if s[c] - s.get(weakest, -np.inf) >= REPLACE_GAP_Z:
+                    target.remove(weakest)
+                    target.append(c)
+                    weakest = min(target, key=lambda x: s.get(x, -np.inf))
+        # §4.3 industry cap (only when a sector map is supplied)
+        if sector:
+            counts: dict[str, int] = {}
+            capped = []
+            for c in target:
+                ind = sector.get(c, "unknown")
+                if counts.get(ind, 0) >= max(1, int(target_names * 0.30)):
+                    continue
+                counts[ind] = counts.get(ind, 0) + 1
+                capped.append(c)
+            target = capped
+        # fewer than target_names qualified -> hold fewer names (§4.2, never pad)
+
+        tradable = [c for c in target if pd.notna(px.get(c)) and px[c] > 0]
+        if not tradable and holdings:
+            log.append(f"{exec_date.date()}: no tradable target, holdings kept")
+            nav_rows.append((exec_date, cash + sum(
+                sh * (px.get(c) if pd.notna(px.get(c)) else 0.0)
+                for c, sh in holdings.items()) +
+                initial_capital * (1 - equity_frac)))
+            continue
+
+        # --- §5.2 hard cap: sells per month <= 40% of sleeve value ---
+        # (skipped on the initial build: buying from cash is not turnover)
+        sleeve_value = cash + sum(
+            sh * (px[c] if pd.notna(px.get(c)) else 0.0)
+            for c, sh in holdings.items())
+        if holdings:
+            def _sells(tgt):
+                return sum(holdings[c] * px[c] for c in holdings
+                           if c not in tgt and pd.notna(px.get(c)))
+            guard = 0
+            while _sells(tradable) / max(sleeve_value, 1) > \
+                    max_monthly_turnover and guard < 100:
+                guard += 1
+                sold = [c for c in holdings
+                        if c not in tradable and c in rank
+                        and pd.notna(px.get(c))]
+                if not sold:
+                    break
+                best = min(sold, key=lambda x: rank[x])
+                newcomers_in = [c for c in tradable if c not in keep]
+                if newcomers_in:
+                    worst = max(newcomers_in, key=lambda x: rank[x])
+                    tradable.remove(worst)
+                tradable.append(best)
+            if guard:
+                log.append(f"{exec_date.date()}: turnover cap bound, "
+                           f"restored {guard} holding(s)")
+
+        # --- value sleeve, trade per-name deltas, deduct costs ---
+        per_name = sleeve_value / len(tradable)
+        new_holdings = {c: per_name / px[c] for c in tradable}
+        buys = sells = 0.0
+        for c in set(holdings) | set(new_holdings):
+            old_v = holdings.get(c, 0.0) * px[c] \
+                if c in holdings and pd.notna(px.get(c)) else 0.0
+            new_v = new_holdings.get(c, 0.0) * px[c] \
+                if c in new_holdings else 0.0
+            if new_v > old_v:
+                buys += new_v - old_v
+            else:
+                sells += old_v - new_v
+        cost = buys * BUY_COST + sells * SELL_COST
+        cash = sleeve_value - sum(sh * px[c] for c, sh in new_holdings.items()) \
+            - cost
+        holdings = new_holdings
+        snapshots.append((exec_date, dict(holdings), cash))
+        trade_rows.append({
+            "signal_date": signal_date, "exec_date": exec_date,
+            "names": len(tradable), "sold_value": sells,
+            "bought_value": buys, "cost": cost,
+            "turnover": max(buys, sells) / max(sleeve_value, 1),
+        })
+        nav_rows.append((exec_date, sleeve_value - cost +
+                         initial_capital * (1 - equity_frac)))
+
+    nav = pd.Series({d: v for d, v in nav_rows}, name="nav").sort_index()
+    trades = pd.DataFrame(trade_rows)
+    metrics = compute_metrics(nav, trades)
+    if not return_daily:
+        return nav, trades, metrics, log
+    # --- daily NAV from snapshots (forward-filled closes) ---
+    px_ff = prices.ffill()
+    non_eq = initial_capital * (1 - equity_frac)
+    daily = {}
+    snap_i = -1
+    for d in px_ff.index:
+        while snap_i + 1 < len(snapshots) and snapshots[snap_i + 1][0] <= d:
+            snap_i += 1
+        if snap_i < 0:
+            continue
+        _, h, csh = snapshots[snap_i]
+        row = px_ff.loc[d]
+        val = csh + sum(sh * row[c] for c, sh in h.items()
+                        if c in row.index and pd.notna(row[c]))
+        daily[d] = val + non_eq
+    daily_nav = pd.Series(daily, name="nav_daily").sort_index()
+    return nav, trades, metrics, log, daily_nav
+
+
+def compute_metrics(nav: pd.Series, trades: pd.DataFrame) -> dict:
+    """§6.2 metrics. Returns NaN (not zero) when the sample is too short."""
+    if len(nav) < 2:
+        return {"n_months": len(nav)}
+    rets = nav.pct_change().dropna()
+    total = float(nav.iloc[-1] / nav.iloc[0] - 1)
+    years = max((nav.index[-1] - nav.index[0]).days / 365.25, 1 / 12)
+    ann = float((1 + total) ** (1 / years) - 1) if total > -1 else float("nan")
+    dd = float((nav / nav.cummax() - 1).min())
+    monthly = rets.resample("ME").apply(lambda x: (1 + x).prod() - 1)
+    vol = float(monthly.std(ddof=1) * math.sqrt(12)) if len(monthly) > 1 \
+        else float("nan")
+    sharpe = float(ann / vol) if vol and vol > 0 else float("nan")
+    # turnover stats exclude the first rebalance (initial build from cash)
+    t = trades.iloc[1:] if len(trades) > 1 else trades.iloc[0:0]
+    return {
+        "n_months": len(nav),
+        "total_return": total,
+        "annual_return": ann,
+        "max_drawdown": dd,
+        "annual_vol": vol,
+        "sharpe_rf0": sharpe,
+        "mean_monthly_turnover": float(t["turnover"].mean())
+        if len(t) else float("nan"),
+        "max_monthly_turnover": float(t["turnover"].max())
+        if len(t) else float("nan"),
+        "total_cost": float(trades["cost"].sum()) if len(trades) else 0.0,
+        "cost_drag_pct_of_capital": float(trades["cost"].sum() /
+                                          nav.iloc[0]) if len(nav) else 0.0,
+    }
+
+
+def self_test() -> dict:
+    """Mechanism checks. Synthetic prices (seeded) + one real-data factor check.
+
+    Synthetic results prove the mechanics run; they are NOT strategy results.
+    """
+    rng = np.random.default_rng(7)
+    dates = pd.bdate_range("2023-01-02", "2025-12-31")
+    codes = [f"00000{i}" for i in range(1, 7)]
+    px = pd.DataFrame({
+        c: 100 * np.exp(np.cumsum(rng.normal(0.0004, 0.012, len(dates))))
+        for c in codes}, index=dates)
+    cal = rebalance_calendar(px)
+    score_rows = {}
+    for sig, _ in cal:
+        score_rows[sig] = {c: float(rng.normal(0, 1)) for c in codes}
+    scores = pd.DataFrame(score_rows).T
+    nav, trades, metrics, log = simulate(px, scores, target_names=4)
+    assert len(nav) == len(cal), "one NAV point per rebalance"
+    assert (nav > 0).all(), "NAV must stay positive"
+    assert len(trades) == len(cal)
+    assert trades["turnover"].max() <= 1.0 + 1e-9, "turnover is a fraction"
+    assert metrics["max_monthly_turnover"] <= 0.40 + 1e-9, \
+        "§5.2 hard cap 40% must hold after the initial build"
+    assert trades["cost"].sum() > 0, "costs must be deducted"
+    assert -1.0 <= metrics["max_drawdown"] <= 0.0
+    # real-data check: Vol_120 for 600519 from the cached qfq file
+    real = load_price_panel(["data/stock_gzmt_qfq.csv"])
+    s = real["600519"].loc[:"2024-01-31"]
+    v = vol120(s)
+    r = np.log(s / s.shift(1)).dropna().tail(120)
+    assert abs(v - float(r.std(ddof=1) * math.sqrt(250))) < 1e-12
+    return {"synthetic_months": len(nav),
+            "synthetic_final_nav": float(nav.iloc[-1]),
+            "synthetic_metrics": metrics,
+            "real_600519_vol120_20240131": v,
+            "real_600519_rows": len(real),
+            "log_lines": len(log)}
+
+
+if __name__ == "__main__":
+    import json
+    print(json.dumps(self_test(), ensure_ascii=False, indent=2,
+                     default=str))
