@@ -300,7 +300,7 @@ def main():
              len(annual_dps), len(ex_dps))
     sector = fc.load_sector_map(codes)
     log.info("sector map: %d stocks (%s)", len(sector),
-             "spot_em.csv" if sector else "MISSING - no neutralisation/cap")
+             "sector_sw.csv (Shenwan L1)" if sector else "MISSING - no neutralisation/cap")
 
     calendar = be.rebalance_calendar(close)
     signal_dates = [s for s, _ in calendar if s.year >= args.start_year]

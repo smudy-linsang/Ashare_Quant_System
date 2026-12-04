@@ -60,10 +60,20 @@ WEIGHTS = {"value": 0.30, "quality": 0.25, "lowvol": 0.25, "dividend": 0.20}
 def load_price_panels(codes, prefer_sina=None):
     """Return (close, amount) panels, forward-filled within each series.
 
-    Source priority per code: Eastmoney qfq file (verified exact vs TX) >
-    Sina qfq file (only for codes in prefer_sina, where TX is corrupt) >
-    Tencent qfq file. Sina qfq files use lowercase columns and are mapped
-    to the EM-compatible layout on load.
+    Source priority per code: the built ``*_qfq_final.csv`` (see
+    src/build_final_prices.py) > Eastmoney qfq file (verified exact vs TX)
+    > Sina qfq file (only for codes in prefer_sina, where TX is corrupt) >
+    Tencent qfq file.
+
+    Why a built file: Tencent qfq is WRONG before 2021 -- its adjustment is
+    additive (close minus cumulative future cash dividends), so early prices
+    go negative for high-dividend names (600519: -79.57 at 2015-12-31; 52/800
+    files contain non-positive closes). It is exact vs Eastmoney only for
+    2021-2026. The final file splices Sina qfq (internally consistent step
+    -function factors, 2015-2020, re-based to the TX anchor over the 2021
+    overlap) with TX qfq (2021-2026), uses Sina whole-window for the 271
+    vendor-flagged names, and carries one manual repair (688615 2-for-1
+    missed by both vendors' factor tables, ex-date 2024-10-09).
     Forward-fill carries the last close across suspensions (design §5.4:
     suspended holdings are carried at the pre-suspension close). A series
     ends at its last row (delisting): after that the price stays NaN and
@@ -75,7 +85,9 @@ def load_price_panels(codes, prefer_sina=None):
         if code in EXCLUDE_CODES:
             log.warning("excluded (manual data-quality override): %s", code)
             continue
-        p = DATA / f"stock_{code}_qfq.csv"
+        p = DATA / f"stock_{code}_qfq_final.csv"
+        if not p.exists():
+            p = DATA / f"stock_{code}_qfq.csv"
         if not p.exists() and code in prefer_sina:
             p = DATA / f"stock_{code}_sina_qfq.csv"
         if not p.exists():
@@ -342,12 +354,33 @@ def _neutralize(z: pd.Series, sector: dict) -> pd.Series:
 
 def build_scores(codes, signal_dates, close, amount, fin_cache, annual_dps,
                  ex_dps, sector, require_all_classes=True, weights=None,
-                 mktcap=None):
+                 mktcap=None, monthly_universe=None, daily_basic=None,
+                 use_daily_basic=False, required_classes=None):
     """Compute monthly composite z-scores.
 
     Returns (scores DataFrame indexed by signal date, diagnostics DataFrame).
     mktcap: optional total-market-cap panel (CNY); when given, the §1.2
     total-cap >= CNY 5bn screen is enforced at each signal date.
+
+    required_classes (v1.2b, new; default None = old behaviour): when given
+    and require_all_classes is False, only these classes are mandatory
+    (any of them NaN -> no score); the remaining classes are optional and
+    renormalised over the available classes (weight sum must still exceed
+    0.5). v1.2b passes ("value", "quality", "lowvol") so dividend is the
+    only optional class. Existing callers pass nothing here, so the v1.2
+    (require_all_classes=True) and v1.2a (require_all_classes=False)
+    code paths are byte-identical to before.
+
+    v1.2 additions (all optional, defaults reproduce v1.1 exactly):
+    - monthly_universe: {signal Timestamp: [6-digit codes]} — the
+      point-in-time CSI800 constituents for that month; only those names
+      are scored that month (removes look-ahead joiners).
+    - daily_basic: {code: DataFrame indexed by trade_date} from tushare
+      daily_basic; when use_daily_basic is True, value E/P = 1/pe_ttm,
+      B/P = 1/pb and dividend yield = dv_ttm/100 come from the signal-date
+      row, the total/free-float cap screens use total_mv/circ_mv (万元),
+      and dividend sustainability uses year-end dv_ttm history. Quality
+      and low-vol still use financials/prices.
     """
     W = dict(WEIGHTS)
     if weights:
@@ -359,6 +392,9 @@ def build_scores(codes, signal_dates, close, amount, fin_cache, annual_dps,
         if len(px) < 130:
             continue
         price = px.iloc[-1]
+        # v1.2: point-in-time candidate pool for this month
+        eligible = monthly_universe.get(sig, codes) if monthly_universe else codes
+        eligible = [c for c in eligible if c in close.columns]
         # --- low vol: 120d annualised vol on data up to signal date ---
         r = logret.loc[:sig]
         vol = r.tail(120).std(ddof=1) * np.sqrt(250) if len(r) >= 100 else pd.Series(np.nan, index=close.columns)
@@ -367,8 +403,8 @@ def build_scores(codes, signal_dates, close, amount, fin_cache, annual_dps,
         amt_mean = amt60.mean()
         amt_n = amt60.count()
         first_date = close.apply(lambda s: s.first_valid_index())
-        fac = {c: {} for c in codes}
-        for c in codes:
+        fac = {c: {} for c in eligible}
+        for c in eligible:
             if pd.isna(price.get(c)):
                 continue
             # listing >= 6 months + turnover screen
@@ -377,8 +413,21 @@ def build_scores(codes, signal_dates, close, amount, fin_cache, annual_dps,
                 continue
             if amt_n.get(c, 0) < 40 or amt_mean.get(c, np.nan) < TURNOVER_MIN:
                 continue
-            # total market-cap screen (§1.2, >= CNY 5bn) when mktcap given
-            if mktcap is not None and not mktcap.empty and c in mktcap.columns:
+            # --- market-cap screens (§1.2) ---
+            db_row = None
+            if use_daily_basic and daily_basic is not None:
+                from pit_data import (CIRC_MV_MIN_WAN, TOTAL_MV_MIN_WAN,
+                                      daily_basic_at)
+                db_row = daily_basic_at(daily_basic, c, sig)
+                if db_row is None:
+                    continue
+                tot = db_row.get("total_mv", np.nan)
+                cir = db_row.get("circ_mv", np.nan)
+                if pd.isna(tot) or tot < TOTAL_MV_MIN_WAN:
+                    continue
+                if pd.isna(cir) or cir < CIRC_MV_MIN_WAN:
+                    continue
+            elif mktcap is not None and not mktcap.empty and c in mktcap.columns:
                 mc = mktcap[c].loc[:sig]
                 if len(mc) == 0 or pd.isna(mc.iloc[-1]) or mc.iloc[-1] < 5_000_000_000:
                     continue
@@ -388,19 +437,32 @@ def build_scores(codes, signal_dates, close, amount, fin_cache, annual_dps,
                 continue
             # --- value ---
             ep = bpp = dy = np.nan
-            if fin:
-                e = fin["eps_ttm"].loc[:sig]
-                if len(e) and e.iloc[-1] > 0:
-                    ep = float(e.iloc[-1]) / p
-                b = fin["bps"].loc[:sig]
-                if len(b) and b.iloc[-1] > 0:
-                    bpp = float(b.iloc[-1]) / p
-            dps_ttm = 0.0
-            if c in ex_dps:
-                dps_ttm = sum(d for ex, d in ex_dps[c]
-                              if sig - pd.Timedelta(days=365) < ex <= sig)
-            if dps_ttm is not None:
-                dy = dps_ttm / p
+            if use_daily_basic and db_row is not None:
+                # tushare daily_basic is point-in-time by construction;
+                # pe_ttm is NaN (not negative) for loss-makers.
+                pe = db_row.get("pe_ttm", np.nan)
+                if pd.notna(pe) and pe > 0:
+                    ep = 1.0 / float(pe)
+                pb = db_row.get("pb", np.nan)
+                if pd.notna(pb) and pb > 0:
+                    bpp = 1.0 / float(pb)
+                dv = db_row.get("dv_ttm", np.nan)
+                if pd.notna(dv):
+                    dy = float(dv) / 100.0
+            else:
+                if fin:
+                    e = fin["eps_ttm"].loc[:sig]
+                    if len(e) and e.iloc[-1] > 0:
+                        ep = float(e.iloc[-1]) / p
+                    b = fin["bps"].loc[:sig]
+                    if len(b) and b.iloc[-1] > 0:
+                        bpp = float(b.iloc[-1]) / p
+                dps_ttm = 0.0
+                if c in ex_dps:
+                    dps_ttm = sum(d for ex, d in ex_dps[c]
+                                  if sig - pd.Timedelta(days=365) < ex <= sig)
+                if dps_ttm is not None:
+                    dy = dps_ttm / p
             fac[c]["ep"], fac[c]["bp"], fac[c]["dy"] = ep, bpp, dy
             # --- quality ---
             roe = cf = db = np.nan
@@ -419,8 +481,23 @@ def build_scores(codes, signal_dates, close, amount, fin_cache, annual_dps,
             fac[c]["vol"] = float(vol.get(c, np.nan)) if c in vol.index else np.nan
             # --- dividend sustainability (completed calendar years only) ---
             yrs, cv, pay, dy3 = np.nan, np.nan, np.nan, np.nan
+            if use_daily_basic and daily_basic is not None and c in daily_basic:
+                # year-end dv_ttm history replaces the fhps DPS history;
+                # payout cannot be derived from a yield, so it stays NaN
+                # (class mean renormalises over the available sub-factors).
+                from pit_data import annual_dv_ttm
+                comp = annual_dv_ttm(daily_basic[c])
+                comp = comp[comp.index < sig.year] / 100.0
+                last5 = comp.tail(5)
+                if len(last5) >= 3:
+                    yrs = float((last5 > 0).sum())
+                    mu = float(last5.mean())
+                    cv = float(last5.std(ddof=1) / mu) if mu > 0 else np.nan
+                    if mu == 0:
+                        cv = float(last5.max() + 1.0) if len(last5) else np.nan
+                    dy3 = float(last5.tail(3).mean())
             dps_s = annual_dps.get(c)
-            if dps_s is not None and len(dps_s):
+            if dps_s is not None and len(dps_s) and not use_daily_basic:
                 comp = dps_s[dps_s.index < sig.year]  # completed years only
                 last5 = comp.tail(5)
                 if len(last5) >= 3:
@@ -477,12 +554,21 @@ def build_scores(codes, signal_dates, close, amount, fin_cache, annual_dps,
         if require_all_classes:
             score = comp.dropna().apply(
                 lambda row: sum(W[k] * row[k] for k in W), axis=1)
+        elif required_classes is not None:
+            # v1.2b: the listed classes are mandatory (any NaN -> no
+            # score); the rest are optional and renormalised over the
+            # available classes (weight sum must still exceed 0.5).
+            req = list(required_classes)
+            ok = comp[req].notna().all(axis=1)
+            wsum = comp.notna().mul(pd.Series(W)).sum(axis=1)
+            score = (comp.mul(pd.Series(W)).sum(axis=1, skipna=True) / wsum
+                     ).where(ok & (wsum > 0.5))
         else:
             wsum = comp.notna().mul(pd.Series(W)).sum(axis=1)
             score = (comp.mul(pd.Series(W)).sum(axis=1, skipna=True) / wsum
                      ).where(wsum > 0.5)
         rows[sig] = score
-        diag.append({"signal_date": sig, "universe": len(codes),
+        diag.append({"signal_date": sig, "universe": len(eligible),
                      "priced": int(price.notna().sum()),
                      "with_factors": int(F.shape[0]),
                      "scored": int(score.notna().sum()),

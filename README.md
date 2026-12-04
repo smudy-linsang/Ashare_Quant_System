@@ -4,6 +4,14 @@
 
 **状态：研发中，虚拟盘验证阶段，未实盘。虚拟盘是考试，考不过不上实盘。**
 
+## 版本进展
+
+- v1（2026-12-02）：年化 +10.18%、回撤 −14.86%，股债再平衡未建模、权益漂到 80.6%
+- v1.1：补月度再平衡、换手缓冲放宽到 70%/1.0z，年化 +8.83%、回撤 −14.45%，权益锁回 55%
+- v1.2（tushare 时点数据）：时点成分 + 全收益基准 + daily_basic 因子，年化 +6.70%、回撤 −13.76%、年超额 +2.77%；等权对照组从 +12.22% 掉到 +1.41%，约 10.8 个点是幸存者偏差
+- v1.2a（办法A，三类重整）：年化 +3.56%、年超额 −1.07%，不支持进虚拟盘；拆解见 `reports/decompose-v1.2a.md`——同窗口差距 4.97 个点里 96% 来自缺质量的股
+- v1.2b（红利可选、质量必备）：年化 +7.68%、回撤 −15.46%、年超额 +2.69%，样本外超额 +8.61%，支持按此口径进虚拟盘（虚拟盘尚未开启）
+
 ## 方法论
 
 - 股票池：中证800成分，剔 ST、退市风险、小市值彩票型
@@ -23,10 +31,14 @@
 - `docs/strategy-design.md`：策略设计文档（v0.1，已评审通过）
 - `docs/data-validation.md`：数据源验证报告（akshare 免费渠道、三处硬缺口与缓解办法）
 - `docs/data-plan.md`：取数方案（腾讯源前复权价与东财逐数一致，批量行情走腾讯源）
+- `docs/v1.2-plan.md`：v1.2 重跑方案（时点成分、全收益基准、daily_basic 因子、价格覆盖审计）
+- `reports/backtest-v1.md`、`backtest-v1.1.md`、`backtest-v1.2.md`、`backtest-v1.2a.md`、`backtest-v1.2b.md`：各版回测报告
+- `reports/decompose-v1.2a.md`：v1.2a 差距拆解（缺质量 vs 缺红利）
 - `src/backtest_engine.py`：回测引擎
 - `src/data_fetch.py`：取数模块（20 秒间隔 + 退避 + 缓存）
-- `src/factors.py`、`src/fetch_*.py`、`src/run_backtest_v1.py`：因子与回测脚本
-- `src/validate_data*.py`：数据核查脚本
+- `src/factors.py`、`src/fetch_*.py`、`src/run_backtest_v1*.py`：因子与回测脚本
+- `src/validate_data*.py`、`src/validate_tushare_v12.py`：数据核查脚本
+- `src/pit_data.py`：时点成分读取；`local-fetch/`：tushare 本地取数包（修正后脚本 + 步骤说明）
 
 ## 数据
 

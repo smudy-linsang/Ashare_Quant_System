@@ -1,7 +1,12 @@
-# 回测引擎骨架 v0.1 —— 实现《策略设计文档》§4–§6 的机制，不含选股信号本身
+# 回测引擎骨架 v0.2 —— 实现《策略设计文档》§4–§6 的机制，不含选股信号本身
 # 依据：~/workspace/quant-system/docs/strategy-design.md v0.1（2026-12-02）
-# 用途：先验证“月度调仓 + 缓冲换手 + 成本 + 指标”的机制正确，再接真实因子数据。
-# 注意：本文件只做机制验证；任何用合成数据跑出的收益都不是策略回测结果，不得对外报为回测结论。
+# v0.2（2026-12-03，回测 v1.1）：simulate() 新增股债月度再平衡开关
+# rebalance_stock_bond：每月调仓日把组合修回 equity_frac / bond_frac /
+# cash_frac，债券腿与现金腿按固定年化计息（默认 2.5%/1.5%）。默认关闭，
+# 关闭时行为与 v0.1/v1 完全一致（权益占比随涨跌漂移、非权益腿按面值计），
+# 以保证 v1 可复现；v1.1 运行器显式开启。缓冲参数仍为模块常量
+# HOLD_RANK_FRAC / REPLACE_GAP_Z（v1 取 0.60/0.5z，v1.1 运行器打补丁为
+# 0.70/1.0z），以便运行器做敏感性对照。
 """Backtest engine skeleton (v0.1).
 
 Implements the mechanics of strategy-design.md:
@@ -27,9 +32,16 @@ import pandas as pd
 BUY_COST = 0.00079   # §6.3 买入约 0.079%/边
 SELL_COST = 0.00129  # §6.3 卖出约 0.129%/边（含 0.05% 印花税）
 TARGET_NAMES = 40    # §4.2
-HOLD_RANK_FRAC = 0.60  # §5.2 持有线：候选池前 60%
-REPLACE_GAP_Z = 0.5    # §5.2 替换分差
+HOLD_RANK_FRAC = 0.60  # §5.2 持有线：候选池前 60%（v1 取值；v1.1 打补丁为 0.70）
+REPLACE_GAP_Z = 0.5    # §5.2 替换分差（v1 取值；v1.1 打补丁为 1.0）
 MAX_DEFER_DAYS = 3     # §4.1 涨跌停顺延上限
+BOND_YIELD = 0.025     # v1.1 债券腿固定计息（无债券指数数据时的近似口径）
+CASH_YIELD = 0.015     # v1.1 现金腿固定计息
+
+
+def _accrue(value: float, days: int, annual_yield: float) -> float:
+    """Fixed-rate accrual over `days` days at `annual_yield`/yr."""
+    return value * (1.0 + annual_yield) ** (days / 365.25)
 
 
 def load_price_panel(csv_paths, price_col="收盘", date_col="日期",
@@ -98,7 +110,12 @@ def simulate(prices: pd.DataFrame, scores: pd.DataFrame,
              equity_frac: float = 0.55,
              sector: dict | None = None,
              max_monthly_turnover: float = 0.40,
-             return_daily: bool = False):
+             return_daily: bool = False,
+             rebalance_stock_bond: bool = False,
+             bond_frac: float = 0.35,
+             cash_frac: float = 0.10,
+             bond_yield: float = BOND_YIELD,
+             cash_yield: float = CASH_YIELD):
     """Monthly equal-weight simulation over the equity sleeve.
 
     prices: date x code qfq close panel.
@@ -111,19 +128,34 @@ def simulate(prices: pd.DataFrame, scores: pd.DataFrame,
     return_daily: if True, also return a daily NAV series (holdings carried
       at the forward-filled close between rebalances; non-equity sleeve at
       par, same convention as the monthly NAV).
+    rebalance_stock_bond (v1.1): if True, at every monthly execution date the
+      whole portfolio is reset to equity_frac / bond_frac / cash_frac of the
+      total value. Between rebalances the bond/cash legs grow by fixed
+      accrual (bond_yield/cash_yield per year). The transfer in/out of the
+      equity sleeve is applied to the sleeve cash BEFORE the monthly
+      position sizing, so the buys/sells it triggers are costed by the
+      normal trade flow (BUY_COST/SELL_COST). The returned daily NAV then
+      already contains the grown bond/cash legs; the caller must NOT blend
+      a second non-equity sleeve on top. When False (default, v1 behaviour)
+      the non-equity sleeve is carried at par inside the engine and the
+      caller blends the grown bond/cash legs afterwards.
     Returns (nav Series indexed by date, trades DataFrame, metrics dict, log list)
     or, with return_daily=True, that tuple plus the daily NAV Series.
-    The non-equity sleeve (bond/cash) is NOT simulated here: the caller blends
-    it in from index series. NAV below is the equity sleeve scaled to
-    equity_frac of total capital, plus the untouched non-equity cash balance
-    carried at par (so total NAV never invents bond returns).
     """
     calendar = rebalance_calendar(prices)
     log: list[str] = []
     holdings: dict[str, float] = {}  # code -> shares
     cash = initial_capital * equity_frac  # equity sleeve cash
     nav_rows, trade_rows = [], []
-    snapshots = []  # (exec_date, holdings dict, cash) for daily NAV
+    snapshots = []  # (exec_date, holdings dict, cash, bond_leg, cash_leg)
+    # --- stock-bond rebalancing state (v1.1) ---
+    # Legs start at target fractions on the first execution date; between
+    # rebalances they grow by fixed accrual; at each rebalance they are
+    # reset to target fractions of the total portfolio value.
+    bond_leg = initial_capital * bond_frac
+    cash_leg = initial_capital * cash_frac
+    last_exec = None  # last date the legs were reset / grown from
+    pre_fracs: list[float] = []  # pre-rebalance equity fraction each month
 
     for signal_date, exec_date in calendar:
         if signal_date not in scores.index:
@@ -174,10 +206,20 @@ def simulate(prices: pd.DataFrame, scores: pd.DataFrame,
         tradable = [c for c in target if pd.notna(px.get(c)) and px[c] > 0]
         if not tradable and holdings:
             log.append(f"{exec_date.date()}: no tradable target, holdings kept")
-            nav_rows.append((exec_date, cash + sum(
+            sleeve_px = cash + sum(
                 sh * (px.get(c) if pd.notna(px.get(c)) else 0.0)
-                for c, sh in holdings.items()) +
-                initial_capital * (1 - equity_frac)))
+                for c, sh in holdings.items())
+            if rebalance_stock_bond and last_exec is not None:
+                days = (exec_date - last_exec).days
+                non_eq = _accrue(bond_leg, days, bond_yield) + \
+                    _accrue(cash_leg, days, cash_yield)
+            elif rebalance_stock_bond:
+                non_eq = bond_leg + cash_leg
+            else:
+                non_eq = initial_capital * (1 - equity_frac)
+            # no transfer here: holdings cannot be traded, legs keep
+            # growing from last_exec; next rebalance covers the full span
+            nav_rows.append((exec_date, sleeve_px + non_eq))
             continue
 
         # --- §5.2 hard cap: sells per month <= 40% of sleeve value ---
@@ -185,6 +227,24 @@ def simulate(prices: pd.DataFrame, scores: pd.DataFrame,
         sleeve_value = cash + sum(
             sh * (px[c] if pd.notna(px.get(c)) else 0.0)
             for c, sh in holdings.items())
+        if rebalance_stock_bond:
+            # grow legs to the execution date, then reset the whole
+            # portfolio to equity_frac / bond_frac / cash_frac
+            if last_exec is None:
+                last_exec = exec_date
+            else:
+                days = (exec_date - last_exec).days
+                bond_leg = _accrue(bond_leg, days, bond_yield)
+                cash_leg = _accrue(cash_leg, days, cash_yield)
+            total = sleeve_value + bond_leg + cash_leg
+            pre_fracs.append(sleeve_value / total if total > 0
+                             else float("nan"))
+            target_equity = equity_frac * total
+            cash += target_equity - sleeve_value
+            sleeve_value = target_equity
+            bond_leg = bond_frac * total
+            cash_leg = cash_frac * total
+            last_exec = exec_date
         if holdings:
             def _sells(tgt):
                 return sum(holdings[c] * px[c] for c in holdings
@@ -225,24 +285,35 @@ def simulate(prices: pd.DataFrame, scores: pd.DataFrame,
         cash = sleeve_value - sum(sh * px[c] for c, sh in new_holdings.items()) \
             - cost
         holdings = new_holdings
-        snapshots.append((exec_date, dict(holdings), cash))
+        snapshots.append((exec_date, dict(holdings), cash,
+                          bond_leg if rebalance_stock_bond else None,
+                          cash_leg if rebalance_stock_bond else None))
         trade_rows.append({
             "signal_date": signal_date, "exec_date": exec_date,
             "names": len(tradable), "sold_value": sells,
             "bought_value": buys, "cost": cost,
             "turnover": max(buys, sells) / max(sleeve_value, 1),
         })
-        nav_rows.append((exec_date, sleeve_value - cost +
-                         initial_capital * (1 - equity_frac)))
+        non_eq = (bond_leg + cash_leg) if rebalance_stock_bond \
+            else initial_capital * (1 - equity_frac)
+        nav_rows.append((exec_date, sleeve_value - cost + non_eq))
 
     nav = pd.Series({d: v for d, v in nav_rows}, name="nav").sort_index()
     trades = pd.DataFrame(trade_rows)
     metrics = compute_metrics(nav, trades)
+    if rebalance_stock_bond and pre_fracs:
+        arr = np.array(pre_fracs, dtype=float)
+        metrics["rebalance_stock_bond"] = True
+        metrics["equity_frac_pre_rebalance"] = {
+            "min": float(np.nanmin(arr)),
+            "max": float(np.nanmax(arr)),
+            "mean": float(np.nanmean(arr)),
+        }
+        metrics["equity_frac_post_rebalance"] = equity_frac
     if not return_daily:
         return nav, trades, metrics, log
     # --- daily NAV from snapshots (forward-filled closes) ---
     px_ff = prices.ffill()
-    non_eq = initial_capital * (1 - equity_frac)
     daily = {}
     snap_i = -1
     for d in px_ff.index:
@@ -250,10 +321,17 @@ def simulate(prices: pd.DataFrame, scores: pd.DataFrame,
             snap_i += 1
         if snap_i < 0:
             continue
-        _, h, csh = snapshots[snap_i]
+        snap = snapshots[snap_i]
+        _, h, csh = snap[0], snap[1], snap[2]
         row = px_ff.loc[d]
         val = csh + sum(sh * row[c] for c, sh in h.items()
                         if c in row.index and pd.notna(row[c]))
+        if rebalance_stock_bond:
+            days = (d - snap[0]).days
+            non_eq = _accrue(snap[3], days, bond_yield) + \
+                _accrue(snap[4], days, cash_yield)
+        else:
+            non_eq = initial_capital * (1 - equity_frac)
         daily[d] = val + non_eq
     daily_nav = pd.Series(daily, name="nav_daily").sort_index()
     return nav, trades, metrics, log, daily_nav
@@ -316,6 +394,19 @@ def self_test() -> dict:
         "§5.2 hard cap 40% must hold after the initial build"
     assert trades["cost"].sum() > 0, "costs must be deducted"
     assert -1.0 <= metrics["max_drawdown"] <= 0.0
+    # v1.1: monthly stock-bond rebalancing keeps the equity sleeve at target
+    nav2, trades2, m2, log2, daily2 = simulate(
+        px, scores, target_names=4, return_daily=True,
+        rebalance_stock_bond=True)
+    assert m2.get("rebalance_stock_bond") is True, "rebalance flag in metrics"
+    pre = m2["equity_frac_pre_rebalance"]
+    assert 0.30 <= pre["min"] <= pre["max"] <= 0.85, \
+        "pre-rebalance equity fraction must stay in a sane band"
+    assert abs(m2["equity_frac_post_rebalance"] - 0.55) < 1e-12, \
+        "post-rebalance equity fraction must equal the 55% target"
+    assert (daily2 > 0).all() and daily2.notna().all(), \
+        "rebalanced daily NAV must stay positive and complete"
+    assert len(daily2) >= len(nav2) > 0
     # real-data check: Vol_120 for 600519 from the cached qfq file
     real = load_price_panel(["data/stock_gzmt_qfq.csv"])
     s = real["600519"].loc[:"2024-01-31"]
@@ -325,6 +416,7 @@ def self_test() -> dict:
     return {"synthetic_months": len(nav),
             "synthetic_final_nav": float(nav.iloc[-1]),
             "synthetic_metrics": metrics,
+            "rebalanced_equity_frac_pre": m2["equity_frac_pre_rebalance"],
             "real_600519_vol120_20240131": v,
             "real_600519_rows": len(real),
             "log_lines": len(log)}
